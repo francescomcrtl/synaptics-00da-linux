@@ -1,5 +1,5 @@
 Package: synaptics-00da-local
-Version: 0.1~local1
+Version: 0.2~local1
 Architecture: amd64
 Section: admin
 Priority: optional
