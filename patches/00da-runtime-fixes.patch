@@ -1,0 +1,278 @@
+diff --git a/libfprint-tod/60-tudor-libfprint-tod.rules b/libfprint-tod/60-tudor-libfprint-tod.rules
+index e43d26b..a95a1b9 100644
+--- a/libfprint-tod/60-tudor-libfprint-tod.rules
++++ b/libfprint-tod/60-tudor-libfprint-tod.rules
+@@ -1,4 +1,4 @@
+ SUBSYSTEM=="usb", ATTRS{idVendor}=="06cb", ATTRS{idProduct}=="00be", ATTRS{dev}=="*", TEST=="power/control", ATTR{power/control}="auto", MODE="0660", GROUP="plugdev"
+ SUBSYSTEM=="usb", ATTRS{idVendor}=="06cb", ATTRS{idProduct}=="00be", ENV{LIBFPRINT_DRIVER}="Tudor TOD"
+-SUBSYSTEM=="usb", ATTRS{idVendor}=="06cb", ATTRS{idProduct}=="00da", ATTRS{dev}=="*", TEST=="power/control", ATTR{power/control}="auto", MODE="0660", GROUP="plugdev"
++SUBSYSTEM=="usb", ATTRS{idVendor}=="06cb", ATTRS{idProduct}=="00da", ATTRS{dev}=="*", TEST=="power/control", ATTR{power/control}="auto", MODE="0660"
+ SUBSYSTEM=="usb", ATTRS{idVendor}=="06cb", ATTRS{idProduct}=="00da", ENV{LIBFPRINT_DRIVER}="Tudor TOD"
+\ No newline at end of file
+diff --git a/libfprint-tod/meson.build b/libfprint-tod/meson.build
+index 9e68c30..3cb6497 100644
+--- a/libfprint-tod/meson.build
++++ b/libfprint-tod/meson.build
+@@ -25,5 +25,6 @@ tudor_tod = shared_module('tudor_tod',
+ )
+ 
+ install_data('60-tudor-libfprint-tod.rules',
+-    install_dir: udev_dep.get_variable(pkgconfig: 'udevdir'),
++    install_dir: udev_dep.get_variable(pkgconfig: 'udevdir') / 'rules.d',
++    install_mode: 'rw-r--r--',
+ )
+\ No newline at end of file
+diff --git a/libtudor/download_driver.sh b/libtudor/download_driver.sh
+index bc16b5f..858ee69 100644
+--- a/libtudor/download_driver.sh
++++ b/libtudor/download_driver.sh
+@@ -1,28 +1,24 @@
+ #!/bin/bash -e
+-# Patched for 06cb:00da: skip hash check (Lenovo updated the installer),
+-# and map v108 DLL filenames to the v104 names expected by the build system.
++# Local variant of upstream download_driver.sh for the 06cb:00da port.
++# Instead of downloading r19fp02w.exe it uses the Synaptics Windows driver
++# DLLs extracted from the Lenovo installer r16sf12w.exe (windrv/).
+ 
+ HASH_FILE="$1"
+ TMP_DIR="$2"
+ OUT_DIR="$3"
+ DLLS=${@:4}
+ 
+-mkdir -p "$TMP_DIR"
++SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
++WINDRV="${SYNA_WINDRV:-$SCRIPT_DIR/../windrv}"
+ 
+-INSTALLER="$TMP_DIR/installer.exe"
+-wget -q --show-progress https://download.lenovo.com/pccbbs/mobiles/r19fp02w.exe -O "$INSTALLER"
+-
+-WINDRV="$TMP_DIR/windrv"
+-mkdir -p "$WINDRV"
+-innoextract -d "$WINDRV" "$INSTALLER"
+-
+-mkdir -p "$OUT_DIR"
++mkdir -p "$TMP_DIR" "$OUT_DIR"
+ for dll in $DLLS
+ do
++    # The build system expects the v104 names while the Lenovo package ships v108
+     src_dll="${dll/104/108}"
+     found=$(find "$WINDRV" -name "$src_dll" -print -quit 2>/dev/null)
+     if [ -z "$found" ]; then
+-        echo "ERROR: $src_dll not found in extracted driver" >&2
++        echo "ERROR: $src_dll not found in $WINDRV" >&2
+         exit 1
+     fi
+     cp "$found" "$OUT_DIR/$dll"
+diff --git a/libtudor/installer.sha b/libtudor/installer.sha
+index 0fb4564..182044e 100644
+--- a/libtudor/installer.sha
++++ b/libtudor/installer.sha
+@@ -1 +1 @@
+-7450e2f94957723533e41a364538c2c788d92956
++77a2ae51978038462b6891551d45bd237e27aeb8b56b656a9a17f7b92399c653
+diff --git a/libtudor/meson.build b/libtudor/meson.build
+index 50f5d4f..fd25a8a 100644
+--- a/libtudor/meson.build
++++ b/libtudor/meson.build
+@@ -32,6 +32,7 @@ libtudor_src = [
+     'src/winapi/pipe.c',
+     'src/winapi/prop.c',
+     'src/winapi/suspend.c',
++    'src/winapi/powrprof.c',
+     'src/winapi/io.c',
+     'src/winapi/system.c',
+     'src/winapi/user32.c',
+diff --git a/libtudor/src/winapi/module.c b/libtudor/src/winapi/module.c
+index b6b7be4..882f00f 100644
+--- a/libtudor/src/winapi/module.c
++++ b/libtudor/src/winapi/module.c
+@@ -80,14 +80,27 @@ __winfnc HANDLE LoadLibraryExW(const char16_t *name, HANDLE file, DWORD flags) {
+ }
+ WINAPI(LoadLibraryExW)
+ 
++static bool winmodule_is_static_handle(HANDLE handle) {
++    bool is_static = false;
++    cant_fail_ret(pthread_rwlock_rdlock(&modules_lock));
++    for(struct winmodule *m = modules_head; m != NULL; m = m->next) {
++        if(m->handle == handle) {
++            is_static = m->cmdline != NULL;
++            break;
++        }
++    }
++    cant_fail_ret(pthread_rwlock_unlock(&modules_lock));
++    return is_static;
++}
++
+ __winfnc BOOL FreeLibrary(HANDLE handle) {
+-    winhandle_destroy(handle);
++    if(!winmodule_is_static_handle(handle)) winhandle_destroy(handle);
+     return TRUE;
+ }
+ WINAPI(FreeLibrary)
+ 
+ __winfnc void FreeLibraryAndExitThread(HANDLE handle, DWORD exit_code) {
+-    winhandle_destroy(handle);
++    if(!winmodule_is_static_handle(handle)) winhandle_destroy(handle);
+     pthread_exit((void*) (uintptr_t) exit_code);
+ }
+ WINAPI(FreeLibraryAndExitThread)
+diff --git a/libtudor/src/winapi/powrprof.c b/libtudor/src/winapi/powrprof.c
+new file mode 100644
+index 0000000..72c2559
+--- /dev/null
++++ b/libtudor/src/winapi/powrprof.c
+@@ -0,0 +1,38 @@
++#include <string.h>
++#include "internal.h"
++
++/* Minimal POWRPROF stubs for the UMDF driver's power queries. */
++
++__winfnc NTSTATUS CallNtPowerInformation(ULONG level, const void *in_buf, ULONG in_size, void *out_buf, ULONG out_size) {
++    (void) in_buf;
++    (void) in_size;
++    log_debug("CallNtPowerInformation(level=%u, in_size=%u, out_size=%u)", (unsigned) level, (unsigned) in_size, (unsigned) out_size);
++
++    /* The driver asks for SystemPowerCapabilities (4): return a zeroed
++     * SYSTEM_POWER_CAPABILITIES struct, so no sleep states/AoAc are reported. */
++    if(out_buf && out_size) memset(out_buf, 0, out_size);
++    return STATUS_SUCCESS;
++}
++WINAPI(CallNtPowerInformation)
++
++__winfnc DWORD PowerReadACValueIndex(void *root_key, const GUID *scheme, const GUID *subgroup, const GUID *setting, DWORD *value) {
++    (void) root_key;
++    (void) scheme;
++    (void) subgroup;
++    (void) setting;
++    log_debug("PowerReadACValueIndex()");
++    if(value) *value = 0;
++    return ERROR_SUCCESS;
++}
++WINAPI(PowerReadACValueIndex)
++
++__winfnc DWORD PowerReadDCValueIndex(void *root_key, const GUID *scheme, const GUID *subgroup, const GUID *setting, DWORD *value) {
++    (void) root_key;
++    (void) scheme;
++    (void) subgroup;
++    (void) setting;
++    log_debug("PowerReadDCValueIndex()");
++    if(value) *value = 0;
++    return ERROR_SUCCESS;
++}
++WINAPI(PowerReadDCValueIndex)
+diff --git a/libtudor/src/winapi/sync.c b/libtudor/src/winapi/sync.c
+index 7557da9..d53a214 100644
+--- a/libtudor/src/winapi/sync.c
++++ b/libtudor/src/winapi/sync.c
+@@ -3,6 +3,7 @@
+ #include <stdbool.h>
+ #include <pthread.h>
+ #include <errno.h>
++#include <time.h>
+ #include "internal.h"
+ 
+ DWORD win_wait_sync_obj(HANDLE handle, DWORD timeout) {
+@@ -93,6 +94,7 @@ static struct sync_event {
+     pthread_mutex_t lock;
+     pthread_cond_t cond;
+     bool state;
++    int waiters;
+ } *events_head;
+ 
+ static void evt_destr(struct sync_event *evt) {
+@@ -105,6 +107,17 @@ static void evt_destr(struct sync_event *evt) {
+ 
+     cant_fail_ret(pthread_rwlock_unlock(&events_lock));
+ 
++    //Like on Windows, closing the handle must not free an event while another
++    //thread is still waiting on it. If waiters are active, leak the object
++    //instead of aborting on EBUSY / causing a use-after-free.
++    cant_fail_ret(pthread_mutex_lock(&evt->lock));
++    int waiters = evt->waiters;
++    cant_fail_ret(pthread_mutex_unlock(&evt->lock));
++    if(waiters > 0) {
++        log_warn("Closing sync event with %d active waiter(s); leaving it allocated", waiters);
++        return;
++    }
++
+     //Free memory
+     cant_fail_ret(pthread_cond_destroy(&evt->cond));
+     cant_fail_ret(pthread_mutex_destroy(&evt->lock));
+@@ -115,13 +128,19 @@ static void evt_destr(struct sync_event *evt) {
+ static DWORD evt_wait(struct sync_event *evt, DWORD timeout) {
+     DWORD res = 0;
+     cant_fail_ret(pthread_mutex_lock(&evt->lock));
++    evt->waiters++;
+ 
+     //Wait for the event
+     while(!evt->state) {
+         if(timeout != INFINITE) {
+             struct timespec time;
+-            time.tv_nsec = timeout * 10000000L;
+-            time.tv_sec = timeout / 1000L;
++            clock_gettime(CLOCK_REALTIME, &time);
++            time.tv_sec += timeout / 1000L;
++            time.tv_nsec += (long) (timeout % 1000L) * 1000000L;
++            if(time.tv_nsec >= 1000000000L) {
++                time.tv_sec++;
++                time.tv_nsec -= 1000000000L;
++            }
+             int err = pthread_cond_timedwait(&evt->cond, &evt->lock, &time);
+             if(err == ETIMEDOUT) {
+                 res = WAIT_TIMEOUT;
+@@ -134,6 +153,7 @@ static DWORD evt_wait(struct sync_event *evt, DWORD timeout) {
+     //Auto-reset event
+     if(res == 0 && !evt->manual_reset) evt->state = false;
+ 
++    evt->waiters--;
+     cant_fail_ret(pthread_mutex_unlock(&evt->lock));
+     return res;
+ }
+@@ -148,6 +168,7 @@ HANDLE win_create_event(const char *name, bool initial_state, bool manual_reset)
+     evt->name = name ? strdup(name) : NULL;
+     evt->state = initial_state;
+     evt->manual_reset = manual_reset;
++    evt->waiters = 0;
+     cant_fail_ret(pthread_mutex_init(&evt->lock, NULL));
+     cant_fail_ret(pthread_cond_init(&evt->cond, NULL));
+ 
+diff --git a/libtudor/src/winapi/wdf/object.c b/libtudor/src/winapi/wdf/object.c
+index 549bf17..898d205 100644
+--- a/libtudor/src/winapi/wdf/object.c
++++ b/libtudor/src/winapi/wdf/object.c
+@@ -103,7 +103,11 @@ void wdf_destroy_obj_list(struct wdf_object_list *list) {
+     cant_fail_ret(pthread_rwlock_wrlock(&list->lock));
+ 
+     list->dead = true;
+-    while(list->head) winwdf_destroy_object(list->head);
++    while(list->head) {
++        struct wdf_object *obj = list->head;
++        list->head = obj->next;
++        winwdf_destroy_object(obj);
++    }
+ 
+     cant_fail_ret(pthread_rwlock_unlock(&list->lock));
+ 
+diff --git a/tudor-host-launcher/meson.build b/tudor-host-launcher/meson.build
+index 005bc32..b8e1e2e 100644
+--- a/tudor-host-launcher/meson.build
++++ b/tudor-host-launcher/meson.build
+@@ -18,13 +18,14 @@ executable('tudor_host_launcher', tudor_host_launcher_src,
+     install_dir: INSTALL_DIR,
+ )
+ 
+-install_data('tudor-host-launcher.service', install_dir: '/usr/lib/systemd/system/')
+-install_data('net.reactivated.TudorHostLauncher.conf', install_dir: dbus_dep.get_variable(pkgconfig: 'datadir') / 'dbus-1/system.d')
++install_data('tudor-host-launcher.service', install_dir: '/usr/lib/systemd/system/', install_mode: 'rw-r--r--')
++install_data('net.reactivated.TudorHostLauncher.conf', install_dir: dbus_dep.get_variable(pkgconfig: 'datadir') / 'dbus-1/system.d', install_mode: 'rw-r--r--')
+ 
+ configure_file(
+     input: 'net.reactivated.TudorHostLauncher.service.in',
+     output: 'net.reactivated.TudorHostLauncher.service',
+     configuration: configuration_data({ 'INSTALL_DIR': INSTALL_DIR, }),
+     install: true,
+-    install_dir: dbus_dep.get_variable(pkgconfig: 'system_bus_services_dir')
++    install_dir: dbus_dep.get_variable(pkgconfig: 'system_bus_services_dir'),
++    install_mode: 'rw-r--r--'
+ )
+\ No newline at end of file
