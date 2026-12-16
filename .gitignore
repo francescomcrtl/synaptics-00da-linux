@@ -1,0 +1,12 @@
+# Proprietary Lenovo/Synaptics binaries: never commit these
+/r16sf12w.exe
+/windrv/
+/windrv/*.dll
+
+# Build artifacts and local runtime data
+build/
+*.pkg.tar.zst
+*.db
+*.log
+__pycache__/
+*.pyc
