@@ -1,0 +1,162 @@
+diff --git a/libtudor/src/winapi/wdf/usb.c b/libtudor/src/winapi/wdf/usb.c
+index ce9bad8..44f807c 100644
+--- a/libtudor/src/winapi/wdf/usb.c
++++ b/libtudor/src/winapi/wdf/usb.c
+@@ -381,4 +381,5 @@ struct transfer_req_ctx {
+
+     struct wdf_usb_pipe *pipe;
++    bool abort_pending;
+     struct transfer_req_ctx *xfer_prev, *xfer_next;
+ };
+@@ -386,12 +387,12 @@ struct transfer_req_ctx {
+ #define ABORT_TIMEOUT_SECS 5
+
++// Caller holds xfers_lock across submit and insertion.
+ static void link_pipe_xfer(struct transfer_req_ctx *ctx) {
+     struct wdf_usb_pipe *usb_pipe = ctx->pipe;
+-    cant_fail_ret(pthread_mutex_lock(&usb_pipe->xfers_lock));
++    ctx->abort_pending = false;
+     ctx->xfer_prev = NULL;
+     ctx->xfer_next = usb_pipe->xfers_head;
+     if(usb_pipe->xfers_head) usb_pipe->xfers_head->xfer_prev = ctx;
+     usb_pipe->xfers_head = ctx;
+-    cant_fail_ret(pthread_mutex_unlock(&usb_pipe->xfers_lock));
+ }
+
+@@ -406,9 +407,7 @@ static void unlink_pipe_xfer(struct transfer_req_ctx *ctx) {
+ }
+
+-static bool has_pipe_xfers(struct wdf_usb_pipe *usb_pipe, struct transfer_req_ctx **xfers, int num_xfers) {
++static bool abort_pending(struct wdf_usb_pipe *usb_pipe) {
+     for(struct transfer_req_ctx *ctx = usb_pipe->xfers_head; ctx; ctx = ctx->xfer_next) {
+-        for(int i = 0; i < num_xfers; i++) {
+-            if(ctx == xfers[i]) return true;
+-        }
++        if(ctx->abort_pending) return true;
+     }
+     return false;
+@@ -418,31 +417,18 @@ __winfnc NTSTATUS WdfUsbTargetPipeAbortSynchronously(WDF_DRIVER_GLOBALS *globals
+     struct wdf_usb_pipe *usb_pipe = (struct wdf_usb_pipe*) usb_pipe_obj;
+
+-    //Snapshot the pending transfers - they can't be cancelled with the lock held, as their requests' locks are taken before it when they're started
++    // libusb cancels asynchronously. Avoid taking the request lock or retaining
++    // unowned request pointers past completion. New submissions are not cancelled.
+     cant_fail_ret(pthread_mutex_lock(&usb_pipe->xfers_lock));
+-
+-    int num_xfers = 0;
+-    for(struct transfer_req_ctx *ctx = usb_pipe->xfers_head; ctx; ctx = ctx->xfer_next) num_xfers++;
+-
+-    struct transfer_req_ctx **xfers = NULL;
+-    struct winwdf_request **reqs = NULL;
+-    if(num_xfers > 0) {
+-        xfers = (struct transfer_req_ctx**) malloc(num_xfers * sizeof(struct transfer_req_ctx*));
+-        reqs = (struct winwdf_request**) malloc(num_xfers * sizeof(struct winwdf_request*));
+-        if(!xfers || !reqs) { perror("Couldn't allocate USB pipe abort buffers"); abort(); }
+-
+-        int i = 0;
+-        for(struct transfer_req_ctx *ctx = usb_pipe->xfers_head; ctx; ctx = ctx->xfer_next, i++) {
+-            xfers[i] = ctx;
+-            reqs[i] = ctx->request;
++    NTSTATUS status = STATUS_SUCCESS;
++    for(struct transfer_req_ctx *ctx = usb_pipe->xfers_head; ctx; ctx = ctx->xfer_next) {
++        int rc = libusb_cancel_transfer(ctx->transfer);
++        if(rc && rc != LIBUSB_ERROR_NOT_FOUND) {
++            log_warn("USB pipe cancellation failed: %s", libusb_error_name(rc));
++            status = WINERR_SET_CODE;
++        } else {
++            ctx->abort_pending = true;
+         }
+     }
+
+-    cant_fail_ret(pthread_mutex_unlock(&usb_pipe->xfers_lock));
+-
+-    if(num_xfers <= 0) return STATUS_SUCCESS;
+-
+-    //Cancel the transfers
+-    for(int i = 0; i < num_xfers; i++) winwdf_cancel_request(reqs[i]);
+-
+     //Wait for them to complete
+     struct timespec deadline;
+@@ -450,8 +436,8 @@ __winfnc NTSTATUS WdfUsbTargetPipeAbortSynchronously(WDF_DRIVER_GLOBALS *globals
+     deadline.tv_sec += ABORT_TIMEOUT_SECS;
+
+-    cant_fail_ret(pthread_mutex_lock(&usb_pipe->xfers_lock));
+-    while(has_pipe_xfers(usb_pipe, xfers, num_xfers)) {
++    while(abort_pending(usb_pipe)) {
+         int err = pthread_cond_timedwait(&usb_pipe->xfers_cond, &usb_pipe->xfers_lock, &deadline);
+         if(err == ETIMEDOUT) {
++            status = WINERR_SET_CODE;
+             log_warn("Timed out waiting for aborted transfers on USB pipe ep 0x%02x!", usb_pipe->libusb_ep->bEndpointAddress);
+             break;
+@@ -461,7 +447,5 @@ __winfnc NTSTATUS WdfUsbTargetPipeAbortSynchronously(WDF_DRIVER_GLOBALS *globals
+     cant_fail_ret(pthread_mutex_unlock(&usb_pipe->xfers_lock));
+
+-    free(xfers);
+-    free(reqs);
+-    return STATUS_SUCCESS;
++    return status;
+ }
+ WDFFUNC(WdfUsbTargetPipeAbortSynchronously, 226)
+@@ -549,9 +533,12 @@ static NTSTATUS usb_transfer_start(struct winwdf_request *req, struct transfer_r
+
+     //Submit the transfer
+-    if(ctx->pipe) link_pipe_xfer(ctx);
+-
+-    int usb_err;
+-    if((usb_err = libusb_submit_transfer(ctx->transfer)) != 0) {
+-        if(ctx->pipe) unlink_pipe_xfer(ctx);
++    struct wdf_usb_pipe *pipe = ctx->pipe;
++    if(pipe) cant_fail_ret(pthread_mutex_lock(&pipe->xfers_lock));
++    int usb_err = libusb_submit_transfer(ctx->transfer);
++    if(pipe) {
++        if(!usb_err) link_pipe_xfer(ctx);
++        cant_fail_ret(pthread_mutex_unlock(&pipe->xfers_lock));
++    }
++    if(usb_err != 0) {
+         log_warn("libusb_submit_transfer failed: %d [%s]", usb_err, libusb_error_name(usb_err));
+         return WINERR_SET_CODE;
+@@ -705,3 +692,3 @@ __winfnc NTSTATUS WdfUsbTargetPipeFormatRequestForWrite(WDF_DRIVER_GLOBALS *glob
+     return STATUS_SUCCESS;
+ }
+-WDFFUNC(WdfUsbTargetPipeFormatRequestForWrite, 222)
+\ No newline at end of file
++WDFFUNC(WdfUsbTargetPipeFormatRequestForWrite, 222)
+diff --git a/tudor-host/src/handler.c b/tudor-host/src/handler.c
+index c71fd6a..3fc4ce0 100644
+--- a/tudor-host/src/handler.c
++++ b/tudor-host/src/handler.c
+@@ -21,5 +21,5 @@ struct handler_state {
+             RECGUID guid;
+             enum tudor_finger finger;
+-            bool retry, matches;
++            bool retry, matches, recovered;
+         } verify;
+         struct {
+@@ -200,9 +200,10 @@ static void verify_cb(tudor_async_res_t *res, bool success, struct handler_state
+     //Check success
+     if(!success && !state->action.verify.retry) {
+-        //The driver aborted the capture (e.g. ERROR_OPERATION_ABORTED / 0x800703E3
+-        //from a USB glitch or an out-of-band cancel) without flagging a retry.
+-        //This is recoverable: don't kill the whole host process over it - just
+-        //re-arm the verify. A genuinely dead device will fail the re-arm below
+-        //and still abort, which is the real fatal case.
++        // Permit one recovery per verification, never loop on a dead device.
++        if(state->action.verify.recovered) {
++            log_error("Verify action failed again after recovery");
++            abort();
++        }
++        state->action.verify.recovered = true;
+         log_warn("Verify action failed without retry flag -> re-arming verify");
+         state->action.verify.retry = true;
+@@ -410,4 +411,5 @@ static inline bool handle_msg(struct handler_state *state, enum ipc_msg_type typ
+             state->action.verify.guid = msg.guid;
+             state->action.verify.finger = msg.finger;
++            state->action.verify.recovered = false;
+
+             //Start verify action
+@@ -477,3 +479,3 @@ void run_handler_loop(struct tudor_device *dev, int sock) {
+
+     cant_fail_ret(pthread_mutex_destroy(&state.lock));
+-}
+\ No newline at end of file
++}
