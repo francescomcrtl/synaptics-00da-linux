@@ -1,0 +1,38 @@
+Recover from an aborted capture, allow restart_syscall in the sandbox
+Author: murdokoja-max, https://github.com/Popax21/synaTudor/pull/80
+
+diff --git a/tudor-host/src/handler.c b/tudor-host/src/handler.c
+index e6c31e2ce298ee5ed76e63ae50ff4b82909c0053..c71fd6a15a43acd57ad725b16627f48270e3636c 100644
+--- a/tudor-host/src/handler.c
++++ b/tudor-host/src/handler.c
+@@ -199,8 +199,13 @@ static void verify_cb(tudor_async_res_t *res, bool success, struct handler_state
+ 
+     //Check success
+     if(!success && !state->action.verify.retry) {
+-        log_error("Verify action failed!");
+-        abort();
++        //The driver aborted the capture (e.g. ERROR_OPERATION_ABORTED / 0x800703E3
++        //from a USB glitch or an out-of-band cancel) without flagging a retry.
++        //This is recoverable: don't kill the whole host process over it - just
++        //re-arm the verify. A genuinely dead device will fail the re-arm below
++        //and still abort, which is the real fatal case.
++        log_warn("Verify action failed without retry flag -> re-arming verify");
++        state->action.verify.retry = true;
+     }
+ 
+     //If we're retrying, start again
+diff --git a/tudor-host/src/sandbox.c b/tudor-host/src/sandbox.c
+index 2394843643f572ba29953dbb438668174293ad22..69866a60ef4ce6054a59ad89f62c71b7c884b1a9 100644
+--- a/tudor-host/src/sandbox.c
++++ b/tudor-host/src/sandbox.c
+@@ -189,6 +189,10 @@ static void setup_seccomp() {
+ 
+     cant_fail(seccomp_rule_add(scmp_ctx, SCMP_ACT_ALLOW, SCMP_SYS(poll), 0));
+     cant_fail(seccomp_rule_add(scmp_ctx, SCMP_ACT_ALLOW, SCMP_SYS(ppoll), 0));
++    /* glibc >= 2.44 resumes an interrupted ppoll in libusb's event loop by
++       re-issuing it as restart_syscall; without this the sandbox kills
++       tudor_host with SIGSYS (syscall 219) mid-verify. */
++    cant_fail(seccomp_rule_add(scmp_ctx, SCMP_ACT_ALLOW, SCMP_SYS(restart_syscall), 0));
+     cant_fail(seccomp_rule_add(scmp_ctx, SCMP_ACT_ERRNO(EPERM), SCMP_SYS(open), 0));
+     cant_fail(seccomp_rule_add(scmp_ctx, SCMP_ACT_ERRNO(EPERM), SCMP_SYS(openat), 0));
+     cant_fail(seccomp_rule_add(scmp_ctx, SCMP_ACT_ERRNO(EPERM), SCMP_SYS(openat2), 0));

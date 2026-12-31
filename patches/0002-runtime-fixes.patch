@@ -1,5 +1,8 @@
+Power stubs, use-after-free fixes at shutdown, event waits, udev rule location
+Author: AlexCoder23, https://github.com/francescomcrtl/synaptics-00da-linux/pull/6 (use-after-frees and power stub first reported by xxmarkxx8, https://github.com/francescomcrtl/synaptics-00da-linux/issues/4)
+
 diff --git a/libfprint-tod/60-tudor-libfprint-tod.rules b/libfprint-tod/60-tudor-libfprint-tod.rules
-index e43d26b..a95a1b9 100644
+index e43d26b1681887ab3a51d43a52be309fde9c3fe4..a95a1b90d02fe223a946893bcffc42e523df4c68 100644
 --- a/libfprint-tod/60-tudor-libfprint-tod.rules
 +++ b/libfprint-tod/60-tudor-libfprint-tod.rules
 @@ -1,4 +1,4 @@
@@ -10,7 +13,7 @@ index e43d26b..a95a1b9 100644
  SUBSYSTEM=="usb", ATTRS{idVendor}=="06cb", ATTRS{idProduct}=="00da", ENV{LIBFPRINT_DRIVER}="Tudor TOD"
 \ No newline at end of file
 diff --git a/libfprint-tod/meson.build b/libfprint-tod/meson.build
-index 9e68c30..3cb6497 100644
+index 9e68c30ae5ec42f477abf11c487af2977b6818ca..3cb6497b4521acf51549b9f621be5b4d66aaece5 100644
 --- a/libfprint-tod/meson.build
 +++ b/libfprint-tod/meson.build
 @@ -25,5 +25,6 @@ tudor_tod = shared_module('tudor_tod',
@@ -23,7 +26,7 @@ index 9e68c30..3cb6497 100644
  )
 \ No newline at end of file
 diff --git a/libtudor/download_driver.sh b/libtudor/download_driver.sh
-index bc16b5f..858ee69 100644
+index bc16b5f18582892ddae6464372743a21d805da05..858ee691a6d3544af022df4e89b490d827311848 100644
 --- a/libtudor/download_driver.sh
 +++ b/libtudor/download_driver.sh
 @@ -1,28 +1,24 @@
@@ -64,14 +67,14 @@ index bc16b5f..858ee69 100644
      fi
      cp "$found" "$OUT_DIR/$dll"
 diff --git a/libtudor/installer.sha b/libtudor/installer.sha
-index 0fb4564..182044e 100644
+index 0fb4564ad2f9d51f718c0fedb3669a34fed8c4f7..182044e4d1c113685f4542e7a06718d274c7fa80 100644
 --- a/libtudor/installer.sha
 +++ b/libtudor/installer.sha
 @@ -1 +1 @@
 -7450e2f94957723533e41a364538c2c788d92956
 +77a2ae51978038462b6891551d45bd237e27aeb8b56b656a9a17f7b92399c653
 diff --git a/libtudor/meson.build b/libtudor/meson.build
-index 50f5d4f..fd25a8a 100644
+index 50f5d4ff36a781aacdb58e8265094d4bca2c8229..fd25a8a1e2047bb8b3fb808f17bd97a101aa3daf 100644
 --- a/libtudor/meson.build
 +++ b/libtudor/meson.build
 @@ -32,6 +32,7 @@ libtudor_src = [
@@ -83,7 +86,7 @@ index 50f5d4f..fd25a8a 100644
      'src/winapi/system.c',
      'src/winapi/user32.c',
 diff --git a/libtudor/src/winapi/module.c b/libtudor/src/winapi/module.c
-index b6b7be4..882f00f 100644
+index b6b7be401ac5cc260a9d8a0cc56c19f644226e4c..882f00fb2bdf7b1853b3dbe02570ed4d6479b137 100644
 --- a/libtudor/src/winapi/module.c
 +++ b/libtudor/src/winapi/module.c
 @@ -80,14 +80,27 @@ __winfnc HANDLE LoadLibraryExW(const char16_t *name, HANDLE file, DWORD flags) {
@@ -118,7 +121,7 @@ index b6b7be4..882f00f 100644
  WINAPI(FreeLibraryAndExitThread)
 diff --git a/libtudor/src/winapi/powrprof.c b/libtudor/src/winapi/powrprof.c
 new file mode 100644
-index 0000000..72c2559
+index 0000000000000000000000000000000000000000..72c2559cdadde6428833fdd8cb8c489bd3a76e26
 --- /dev/null
 +++ b/libtudor/src/winapi/powrprof.c
 @@ -0,0 +1,38 @@
@@ -161,7 +164,7 @@ index 0000000..72c2559
 +}
 +WINAPI(PowerReadDCValueIndex)
 diff --git a/libtudor/src/winapi/sync.c b/libtudor/src/winapi/sync.c
-index 7557da9..d53a214 100644
+index 7557da9d0e115ae32bcd417d684c7bf86ab97997..d53a21403300a28b0f7f510b1c6f6f540f2761d8 100644
 --- a/libtudor/src/winapi/sync.c
 +++ b/libtudor/src/winapi/sync.c
 @@ -3,6 +3,7 @@
@@ -237,7 +240,7 @@ index 7557da9..d53a214 100644
      cant_fail_ret(pthread_cond_init(&evt->cond, NULL));
  
 diff --git a/libtudor/src/winapi/wdf/object.c b/libtudor/src/winapi/wdf/object.c
-index 549bf17..898d205 100644
+index 549bf1768abd727b9f53d79cf08d8b9cebdd44de..898d2056c006ad403962c770f74ed7176c389d48 100644
 --- a/libtudor/src/winapi/wdf/object.c
 +++ b/libtudor/src/winapi/wdf/object.c
 @@ -103,7 +103,11 @@ void wdf_destroy_obj_list(struct wdf_object_list *list) {
@@ -254,7 +257,7 @@ index 549bf17..898d205 100644
      cant_fail_ret(pthread_rwlock_unlock(&list->lock));
  
 diff --git a/tudor-host-launcher/meson.build b/tudor-host-launcher/meson.build
-index 005bc32..b8e1e2e 100644
+index 005bc32f4bc341f1cfaf5a4406e18a38e3e1be71..b8e1e2e32c8348e27272ce08c3135033e827255a 100644
 --- a/tudor-host-launcher/meson.build
 +++ b/tudor-host-launcher/meson.build
 @@ -18,13 +18,14 @@ executable('tudor_host_launcher', tudor_host_launcher_src,

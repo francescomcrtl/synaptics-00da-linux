@@ -54,7 +54,8 @@ and [resume fixes from PR 76](https://github.com/Popax21/synaTudor/pull/76),
 plus the verify retry from [murdokoja-max's PR 80](https://github.com/Popax21/synaTudor/pull/80).
 `recovery.patch` cancels pending libusb transfers under the pipe lock instead
 of saving request pointers across callbacks, and limits recovery to one
-extra attempt per verification. The sandbox and initialization delay are unchanged.
+extra attempt per verification. The sandbox additionally allows `restart_syscall` (also from PR 80; added after
+the hardware tests below). The initialization delay is unchanged.
 
 On the E14 Gen 2, the first run rejected both the unregistered and enrolled
 finger. On a repeat run the unregistered finger was rejected and the enrolled

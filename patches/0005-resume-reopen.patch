@@ -1,0 +1,240 @@
+Defer and retry opening the device around suspend/resume
+Author: jayfiro, https://github.com/Popax21/synaTudor/pull/76
+
+diff --git a/libfprint-tod/src/device.c b/libfprint-tod/src/device.c
+index 6cf640074ec24870caac6166411e15062ff21cde..9c10ebba394070c79799331b8cdd9898389babac 100644
+--- a/libfprint-tod/src/device.c
++++ b/libfprint-tod/src/device.c
+@@ -48,12 +48,15 @@ static void ensure_closed(FpiDeviceTudor *tdev) {
+ static GList *dev_list = 0;
+ 
+ static void fpi_device_tudor_init(FpiDeviceTudor *tdev) {
++    tdev->host_died_signal_id = tdev->suspend_signal_id = 0;
+     tdev->usb_fd = -1;
+     tdev->host_has_id = false;
+     tdev->host_sleep_inhib = -1;
+     tdev->ipc_socket = NULL;
+     tdev->ipc_cancel = NULL;
+     tdev->pdata_sensor_name = NULL;
++    tdev->open_waiters = NULL;
++    tdev->open_deferred = false;
+     tdev->close_task = NULL;
+     tdev->close_timeout_src = NULL;
+     tdev->cancel_handler_id = 0;
+@@ -83,6 +86,12 @@ static void fpi_device_tudor_dispose(GObject *obj) {
+ static void fpi_device_tudor_finalize(GObject *obj) {
+     FpiDeviceTudor *tdev = FPI_DEVICE_TUDOR(obj);
+ 
++    //Unsubscribe from signals - the connection is shared, so they would otherwise outlive the device
++    if(tdev->dbus_con) {
++        if(tdev->host_died_signal_id != 0) g_dbus_connection_signal_unsubscribe(tdev->dbus_con, tdev->host_died_signal_id);
++        if(tdev->suspend_signal_id != 0) g_dbus_connection_signal_unsubscribe(tdev->dbus_con, tdev->suspend_signal_id);
++    }
++
+     //Close DBus connection
+     g_clear_object(&tdev->dbus_con);
+ 
+diff --git a/libfprint-tod/src/device.h b/libfprint-tod/src/device.h
+index a81edb1d4fb354cb75340404b18bd3e1030337a2..824baa218a6c0edf3497a2e8c45d281456baf5de 100644
+--- a/libfprint-tod/src/device.h
++++ b/libfprint-tod/src/device.h
+@@ -13,6 +13,7 @@ struct _FpiDeviceTudor {
+     GList *dev_list_link;
+ 
+     GDBusConnection *dbus_con;
++    guint host_died_signal_id, suspend_signal_id;
+     gint usb_fd;
+ 
+     guint host_id;
+@@ -24,6 +25,8 @@ struct _FpiDeviceTudor {
+     IPCMessageBuf *send_msg;
+ 
+     gchar *pdata_sensor_name;
++    GPtrArray *open_waiters;
++    bool open_deferred;
+     GTask *close_task;
+     GSource *close_timeout_src;
+ 
+diff --git a/libfprint-tod/src/open.c b/libfprint-tod/src/open.c
+index 4ea82248032bb5f4903b7b35a65d5ae52d4f7934..0d9b034bf486b39c107e280005d5d3bbb737c312 100644
+--- a/libfprint-tod/src/open.c
++++ b/libfprint-tod/src/open.c
+@@ -76,7 +76,7 @@ static void host_died_signal_cb(GDBusConnection *con, const gchar *sender, const
+ 
+ void register_host_process_monitor(FpiDeviceTudor *tdev) {
+     //Register a signal listener
+-    g_dbus_connection_signal_subscribe(tdev->dbus_con,
++    tdev->host_died_signal_id = g_dbus_connection_signal_subscribe(tdev->dbus_con,
+         TUDOR_HOST_LAUNCHER_SERVICE, TUDOR_HOST_LAUNCHER_INTERF, TUDOR_HOST_LAUNCHER_HOST_DIED_SIGNAL, TUDOR_HOST_LAUNCHER_OBJ,
+         NULL, G_DBUS_SIGNAL_FLAGS_NONE,
+         host_died_signal_cb, tdev, NULL
+@@ -250,7 +250,7 @@ static void init_host_proc(FpiDeviceTudor *tdev, GTask *task, GUsbDevice *usb_de
+     recv_ipc_msg(tdev, init_recv_cb, task);
+ }
+ 
+-void open_device(FpiDeviceTudor *tdev, GAsyncReadyCallback callback, gpointer user_data) {
++static void do_open_device(FpiDeviceTudor *tdev, GAsyncReadyCallback callback, gpointer user_data) {
+     GError *error = NULL;
+ 
+     //Create task
+@@ -325,6 +325,59 @@ void open_device(FpiDeviceTudor *tdev, GAsyncReadyCallback callback, gpointer us
+     }
+ }
+ 
++static void open_waiters_cb(GObject *src_obj, GAsyncResult *res, gpointer user_data) {
++    FpiDeviceTudor *tdev = FPI_DEVICE_TUDOR(src_obj);
++
++    GError *error = NULL;
++    g_task_propagate_int(G_TASK(res), &error);
++
++    //logind refuses sleep inhibitors while a sleep is in progress - keep the waiters and retry once the system has resumed
++    if(error && is_sleep_in_progress_error(error)) {
++        g_info("Deferring tudor device open until resume...");
++        tdev->open_deferred = true;
++        g_clear_error(&error);
++        return;
++    }
++
++    //Complete all tasks which waited for this open
++    GPtrArray *waiters = tdev->open_waiters;
++    tdev->open_waiters = NULL;
++
++    for(guint i = 0; i < waiters->len; i++) {
++        GTask *task = G_TASK(g_ptr_array_index(waiters, i));
++        if(error) g_task_return_error(task, g_error_copy(error));
++        else g_task_return_int(task, 0);
++        g_object_unref(task);
++    }
++
++    g_ptr_array_free(waiters, TRUE);
++    g_clear_error(&error);
++}
++
++void open_device(FpiDeviceTudor *tdev, GAsyncReadyCallback callback, gpointer user_data) {
++    GTask *task = g_task_new(tdev, NULL, callback, user_data);
++
++    //If the device is already being opened (e.g. after resume), wait for that to finish instead of using a half-initialized host
++    if(tdev->open_waiters) {
++        g_debug("Waiting for in-progress tudor device open...");
++        g_ptr_array_add(tdev->open_waiters, task);
++        return;
++    }
++
++    tdev->open_waiters = g_ptr_array_new();
++    g_ptr_array_add(tdev->open_waiters, task);
++    do_open_device(tdev, open_waiters_cb, NULL);
++}
++
++bool resume_deferred_open(FpiDeviceTudor *tdev) {
++    if(!tdev->open_deferred) return false;
++    tdev->open_deferred = false;
++
++    g_info("Retrying deferred tudor device open after resume...");
++    do_open_device(tdev, open_waiters_cb, NULL);
++    return true;
++}
++
+ static void shutdown_timeout_cb(FpDevice *dev, gpointer user_data) {
+     FpiDeviceTudor *tdev = FPI_DEVICE_TUDOR(dev);
+ 
+diff --git a/libfprint-tod/src/open.h b/libfprint-tod/src/open.h
+index b9eca83cd265c53beadb98c3334aaacc755666b8..2c92f52f03bd2e6ae22ef38628bb3051e7270854 100644
+--- a/libfprint-tod/src/open.h
++++ b/libfprint-tod/src/open.h
+@@ -10,6 +10,7 @@
+ void register_host_process_monitor(FpiDeviceTudor *tdev);
+ 
+ void open_device(FpiDeviceTudor *tdev, GAsyncReadyCallback callback, gpointer user_data);
++bool resume_deferred_open(FpiDeviceTudor *tdev);
+ void close_device(FpiDeviceTudor *tdev, bool orphan_host, GAsyncReadyCallback callback, gpointer user_data);
+ 
+ void fpi_device_tudor_probe(FpDevice *dev);
+diff --git a/libfprint-tod/src/suspend.c b/libfprint-tod/src/suspend.c
+index 6267b0b7f9502b81301fe1e9e5c963d341a600f1..2e710a5eda26c67069c693e452976949a214de4a 100644
+--- a/libfprint-tod/src/suspend.c
++++ b/libfprint-tod/src/suspend.c
+@@ -8,6 +8,7 @@
+ #define LOGIND_OBJ "/org/freedesktop/login1"
+ #define LOGIND_PREPARE_SLEEP_SIGNAL "PrepareForSleep"
+ #define LOGIND_SLEEP_INHIBIT_METHOD "Inhibit"
++#define LOGIND_OPERATION_IN_PROGRESS_ERROR "org.freedesktop.login1.OperationInProgress"
+ 
+ static void suspend_close_cb(GObject *src_obj, GAsyncResult *res, gpointer user_data) {
+     GTask *task = G_TASK(res);
+@@ -80,6 +81,21 @@ static void suspend_timeout_cb(FpDevice *dev, gpointer user_data) {
+     }
+ }
+ 
++static void resume_open_cb(GObject *src_obj, GAsyncResult *res, gpointer user_data) {
++    FpiDeviceTudor *tdev = FPI_DEVICE_TUDOR(src_obj);
++
++    //Check for errors
++    GError *error = NULL;
++    g_task_propagate_int(G_TASK(res), &error);
++    if(error) {
++        g_warning("Error reopening tudor device after resume: %s (%s code %d)", error->message, g_quark_to_string(error->domain), error->code);
++        g_clear_error(&error);
++        return;
++    }
++
++    g_info("Reopened tudor device after resume (host ID %d)", tdev->host_id);
++}
++
+ static void suspend_signal_cb(GDBusConnection *con, const gchar *sender, const gchar *obj, const gchar *interf, const gchar *signal, GVariant *params, gpointer user_data) {
+     FpiDeviceTudor *tdev = FPI_DEVICE_TUDOR(user_data);
+ 
+@@ -92,7 +108,17 @@ static void suspend_signal_cb(GDBusConnection *con, const gchar *sender, const g
+     gboolean enter_sleep;
+     g_variant_get(params, "(b)", &enter_sleep);
+ 
+-    if(!enter_sleep) return;
++    if(!enter_sleep) {
++        //Retry an open which was deferred because of the sleep
++        if(resume_deferred_open(tdev)) return;
++
++        //Reopen the device in the background, so that it's ready by the time it's first used after resume
++        if(!tdev->host_has_id) {
++            g_info("Reopening tudor device after resume...");
++            open_device(tdev, resume_open_cb, NULL);
++        }
++        return;
++    }
+ 
+     //Steal the sleep inhibitor
+     gint sleep_inhib = tdev->host_sleep_inhib;
+@@ -123,13 +149,22 @@ static void suspend_signal_cb(GDBusConnection *con, const gchar *sender, const g
+ 
+ void register_suspend_monitor(FpiDeviceTudor *tdev) {
+     //Register a signal listener
+-    g_dbus_connection_signal_subscribe(tdev->dbus_con,
++    tdev->suspend_signal_id = g_dbus_connection_signal_subscribe(tdev->dbus_con,
+         LOGIND_SERVICE, LOGIND_INTERF, LOGIND_PREPARE_SLEEP_SIGNAL, LOGIND_OBJ,
+         NULL, G_DBUS_SIGNAL_FLAGS_NONE,
+         suspend_signal_cb, tdev, NULL
+     );
+ }
+ 
++bool is_sleep_in_progress_error(const GError *error) {
++    if(!g_dbus_error_is_remote_error(error)) return false;
++
++    gchar *name = g_dbus_error_get_remote_error(error);
++    bool in_progress = g_strcmp0(name, LOGIND_OPERATION_IN_PROGRESS_ERROR) == 0;
++    g_free(name);
++    return in_progress;
++}
++
+ bool create_sleep_inhibitor(FpiDeviceTudor *tdev, GError **error) {
+     //Check if we already got a sleep inhibitor
+     if(tdev->host_sleep_inhib >= 0) return true;
+diff --git a/libfprint-tod/src/suspend.h b/libfprint-tod/src/suspend.h
+index 23298b32b47f33451a25ef9a564ba075847730fd..88805c122c61a54239f372f4a7fcb22842f2e229 100644
+--- a/libfprint-tod/src/suspend.h
++++ b/libfprint-tod/src/suspend.h
+@@ -6,6 +6,7 @@
+ #define SUSPEND_CANCEL_TIMEOUT_SECS 10
+ 
+ void register_suspend_monitor(FpiDeviceTudor *tdev);
++bool is_sleep_in_progress_error(const GError *error);
+ bool create_sleep_inhibitor(FpiDeviceTudor *tdev, GError **error);
+ 
+ static inline void close_sleep_inhibitor(gint inhib) {

@@ -31,7 +31,7 @@ git -C src diff "$base...$pr67" > pr67.patch
 git -C src apply ../ubuntu.patch ../pr67.patch "$here/e14-gen2.patch"
 git -C src diff "$base" "$usb" -- libtudor/src/winapi/wdf/usb.c > usb.patch
 git -C src diff "$base" "$resume" -- libfprint-tod/src > resume.patch
-git -C src diff "$base" "$verify" -- tudor-host/src/handler.c > verify.patch
+git -C src diff "$base" "$verify" -- tudor-host/src/handler.c tudor-host/src/sandbox.c > verify.patch
 git -C src apply ../usb.patch ../resume.patch ../verify.patch "$here/recovery.patch"
 meson setup build src --prefix=/usr
 ninja -C build

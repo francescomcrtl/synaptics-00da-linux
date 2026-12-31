@@ -1,0 +1,97 @@
+Fetch the v108 driver that supports 00da and verify its SHA-256; single deadline for event waits
+Author: francescomcrtl
+
+diff --git a/libtudor/download_driver.sh b/libtudor/download_driver.sh
+index 858ee691a6d3544af022df4e89b490d827311848..ffd0c5c48445dca726b40b23fbfdbf6c7e2b7555 100644
+--- a/libtudor/download_driver.sh
++++ b/libtudor/download_driver.sh
+@@ -1,24 +1,43 @@
+-#!/bin/bash -e
+-# Local variant of upstream download_driver.sh for the 06cb:00da port.
+-# Instead of downloading r19fp02w.exe it uses the Synaptics Windows driver
+-# DLLs extracted from the Lenovo installer r16sf12w.exe (windrv/).
++#!/bin/bash
++# Provide the v108 Synaptics DLLs (the ones whose INF lists 06CB:00DA).
++# Uses $SYNA_INSTALLER if set, otherwise downloads r16sf12w.exe from Lenovo.
++# The SHA-256 is always checked against installer.sha.
++set -euo pipefail
+ 
+ HASH_FILE="$1"
+ TMP_DIR="$2"
+ OUT_DIR="$3"
+-DLLS=${@:4}
+-
+-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+-WINDRV="${SYNA_WINDRV:-$SCRIPT_DIR/../windrv}"
++shift 3
+ 
++URL="https://download.lenovo.com/pccbbs/mobiles/r16sf12w.exe"
+ mkdir -p "$TMP_DIR" "$OUT_DIR"
+-for dll in $DLLS
+-do
+-    # The build system expects the v104 names while the Lenovo package ships v108
++
++INSTALLER="${SYNA_INSTALLER:-}"
++if [ -z "$INSTALLER" ]; then
++    INSTALLER="$TMP_DIR/r16sf12w.exe"
++    if ! wget -nv "$URL" -O "$INSTALLER"; then
++        echo "ERROR: couldn't download $URL" >&2
++        echo "Download it with a browser and set SYNA_INSTALLER=/path/to/r16sf12w.exe" >&2
++        exit 1
++    fi
++fi
++
++if [ "$(sha256sum < "$INSTALLER" | cut -d' ' -f1)" != "$(tr -d '[:space:]' < "$HASH_FILE")" ]; then
++    echo "ERROR: SHA-256 mismatch for $INSTALLER" >&2
++    exit 1
++fi
++
++WINDRV="$TMP_DIR/windrv"
++rm -rf "$WINDRV"
++mkdir -p "$WINDRV"
++innoextract -s -d "$WINDRV" "$INSTALLER"
++
++for dll in "$@"; do
++    # The build system uses the v104 names, the 00da package ships v108
+     src_dll="${dll/104/108}"
+-    found=$(find "$WINDRV" -name "$src_dll" -print -quit 2>/dev/null)
++    found="$(find "$WINDRV" -name "$src_dll" -print -quit)"
+     if [ -z "$found" ]; then
+-        echo "ERROR: $src_dll not found in $WINDRV" >&2
++        echo "ERROR: $src_dll not found in $INSTALLER" >&2
+         exit 1
+     fi
+     cp "$found" "$OUT_DIR/$dll"
+diff --git a/libtudor/src/winapi/sync.c b/libtudor/src/winapi/sync.c
+index d53a21403300a28b0f7f510b1c6f6f540f2761d8..76b7706307227cf1de7d1ae5756c9bc394504842 100644
+--- a/libtudor/src/winapi/sync.c
++++ b/libtudor/src/winapi/sync.c
+@@ -130,23 +130,17 @@ static DWORD evt_wait(struct sync_event *evt, DWORD timeout) {
+     cant_fail_ret(pthread_mutex_lock(&evt->lock));
+     evt->waiters++;
+ 
+-    //Wait for the event
++    //Wait for the event (the deadline is computed once, so spurious wakeups don't extend it)
++    struct timespec deadline;
++    if(timeout != INFINITE) win_timeout_to_abstime(timeout, &deadline);
+     while(!evt->state) {
+         if(timeout != INFINITE) {
+-            struct timespec time;
+-            clock_gettime(CLOCK_REALTIME, &time);
+-            time.tv_sec += timeout / 1000L;
+-            time.tv_nsec += (long) (timeout % 1000L) * 1000000L;
+-            if(time.tv_nsec >= 1000000000L) {
+-                time.tv_sec++;
+-                time.tv_nsec -= 1000000000L;
+-            }
+-            int err = pthread_cond_timedwait(&evt->cond, &evt->lock, &time);
++            int err = pthread_cond_timedwait(&evt->cond, &evt->lock, &deadline);
+             if(err == ETIMEDOUT) {
+                 res = WAIT_TIMEOUT;
+                 break;
+             }
+-            cant_fail(err);
++            cant_fail_ret(err);
+         } else cant_fail_ret(pthread_cond_wait(&evt->cond, &evt->lock));
+     }
+ 

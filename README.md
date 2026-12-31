@@ -23,53 +23,67 @@ For **Ubuntu 26.04 on ThinkPad E14 Gen 2**, see the separate [Ubuntu build, test
 
 ## What these patches add
 
-synaTudor upstream supports `06cb:00be`. These patches extend it to `06cb:00da`:
+synaTudor upstream supports `06cb:00be`. The numbered files in [`patches/`](patches) add `06cb:00da` and fix bugs that show up with it. They are applied in order on a pinned synaTudor commit; each file names its author and source.
 
-- **udev rules** — added `06cb:00da` device entry
-- **libfprint-tod** — added `06cb:00da` to the driver device table
-- **`user32.c`** (new file) — Win32 stubs required by the `00da` firmware:
-  - `RegisterPowerSettingNotification` → no-op
-  - `WTSRegisterSessionNotification` → returns TRUE
-- **`reg.c`** — `RegQueryInfoKeyW` stub (firmware queries it at init)
-- **`module.c`** — fixed `GetModuleHandleA/W` NULL self-handle, and `GetModuleHandleExW` FROM_ADDRESS address lookup
-- **`api.h`** — added `base_addr`/`image_size` fields to `winmodule` (required for the above)
-- **`wdf.c`** — `wdf_func_stub` calling convention fix (`__winfnc`), stub for WDF loader pad functions
-- **`wdf/device.c`** — additional WDF device function stubs required by this firmware
-- **`download_driver.sh`** — skip hash check (Lenovo updated the installer) and map v108 DLL names to the v104 names the build system expects
+| Patch | What it does |
+|-------|--------------|
+| `0001` | `06cb:00da` device IDs and the Win32/WDF functions its driver needs |
+| `0002` | Power management stubs, use-after-free fixes at shutdown, udev rule in the right directory |
+| `0003` | Correct timeouts, clocks and string conversion; duplicate enrollment no longer kills the host |
+| `0004`, `0007` | Really cancel pending USB transfers |
+| `0005` | Reopen the sensor after suspend |
+| `0006` | Recover from an aborted capture (`0x800703e3`); allow `restart_syscall`, which killed the host on resume |
+| `0008` | Clean end of the driver's message loop |
+| `0009` | Use Lenovo's `r16sf12w.exe` (driver v108, the one that lists `00DA`) and check its SHA-256 |
 
 ## Requirements
 
-- Arch Linux / CachyOS — or any systemd distro with equivalent packages
-- `git`, `meson`, `ninja`, `pkg-config`, `innoextract`, `wget`
-- `libusb`, `openssl`, `fprintd`
+An x86_64 distro with systemd, `fprintd` and a **TOD** build of libfprint (`libfprint-2-tod-1.pc`).
+
+**Arch / CachyOS**: libfprint-tod is in the AUR and replaces the stock `libfprint`.
 
 ```bash
-# Arch / CachyOS
-sudo pacman -S git meson ninja pkg-config innoextract wget libusb openssl fprintd
+sudo pacman -S --needed base-devel git meson innoextract wget libusb openssl libgusb json-glib libcap libseccomp fprintd
+# then install libfprint-tod from the AUR, e.g.
+paru -S libfprint-tod
 ```
+
+**Ubuntu 26.04**: see [`ubuntu/`](ubuntu) to build a local `.deb`.
+
+**Debian 13**: there is no TOD package, so libfprint has to be built first. See these community guides: [damspada](https://github.com/damspada/synaptics-06cb-00da-debian), [JonatasSC](https://github.com/JonatasSC/validity-00da/blob/main/INSTALL-DEBIAN.md).
 
 ## Installation
 
 ```bash
 git clone https://github.com/francescomcrtl/synaptics-00da-linux.git
 cd synaptics-00da-linux
-sudo ./install.sh
+./install.sh
 ```
 
-The script will:
-1. Clone synaTudor at a pinned commit
-2. Apply the patches and copy `user32.c`
-3. Build (this downloads the Lenovo driver installer ~30 MB to extract the DLLs)
-4. Install and enable the `tudor-host-launcher` systemd service
+Run it as your normal user, **not** with `sudo`: it builds in `./build` and asks for sudo only to install. Use `./install.sh --build-only` to check that it compiles without installing.
+
+If Lenovo refuses the download, get [`r16sf12w.exe`](https://download.lenovo.com/pccbbs/mobiles/r16sf12w.exe) with a browser and run:
+
+```bash
+SYNA_INSTALLER=/path/to/r16sf12w.exe ./install.sh
+```
+
+**Updating from an older version**: `git pull` and run `./install.sh` again. `/opt/synaTudor` is no longer used and can be deleted.
+
+To remove everything: `sudo ./uninstall.sh`
 
 ## Enroll your fingerprint
 
 ```bash
-sudo tudor_cli /var/lib/tudor/data.db -P0x00da
-# type 'y' at the warning prompt, then follow the on-screen instructions
+fprintd-enroll
+fprintd-verify
 ```
 
 ## PAM configuration
+
+> **The files in `pam/` are for Arch-based distros only.** On Debian/Ubuntu they would break `sudo`: use `sudo pam-auth-update --enable fprintd` instead.
+>
+> Keep a root shell open while you change PAM files, and back up the originals.
 
 ### sudo — fingerprint first, password as fallback
 
@@ -85,19 +99,36 @@ sudo cp pam/sddm /etc/pam.d/sddm
 
 > **Note on SDDM:** Press Enter on the login screen with an empty password field to activate the fingerprint prompt. This is a known SDDM limitation — SDDM only starts the PAM conversation when the form is submitted. It is not a bug in this driver.
 
-## Manual start (without fprintd)
+### Plasma Login Manager
 
 ```bash
-sudo systemctl start tudor-host-launcher
-sudo tudor_cli /var/lib/tudor/data.db -P0x00da
+sudo cp pam/plasmalogin /etc/pam.d/plasmalogin
+```
+
+Password first; press Enter with an empty field to use the fingerprint.
+
+## Troubleshooting
+
+```bash
+journalctl -b -u tudor-host-launcher -u fprintd
+```
+
+Please attach that output when opening an issue, with your distro and laptop model.
+
+To test the sensor without fprintd (use a scratch data file, and stop fprintd first):
+
+```bash
+sudo systemctl stop fprintd tudor-host-launcher
+sudo /sbin/tudor/tudor_cli /tmp/tudor-test.db -P0x00da
 ```
 
 ## Credits
 
 - [synaTudor](https://github.com/Popax21/synaTudor) by **Popax21** — the reverse-engineered Linux driver for Synaptics Tudor fingerprint readers. This project would not exist without it.
 - Patches, reverse engineering work, and `06cb:00da` support by **[francescomcrtl](https://github.com/francescomcrtl)**
+- Fixes by **[xxmarkxx8](https://github.com/xxmarkxx8)**, **[AlexCoder23](https://github.com/AlexCoder23)**, **[digitalesIch](https://github.com/digitalesIch)**, **[Mandi-steph](https://github.com/Mandi-steph)**, and the authors of synaTudor PRs [67](https://github.com/Popax21/synaTudor/pull/67) (Luc Fauvel), [75](https://github.com/Popax21/synaTudor/pull/75), [76](https://github.com/Popax21/synaTudor/pull/76) (jayfiro) and [80](https://github.com/Popax21/synaTudor/pull/80) (murdokoja-max)
 - Patch development assisted by **[Claude](https://claude.ai)** (Anthropic) — the Windows API stubs, WDF fixes, and debugging were largely worked out with Claude's help
 
 ## License
 
-GPL-2.0 — same as synaTudor.
+LGPL-2.1, same as synaTudor. See [LICENSE](LICENSE). The Lenovo/Synaptics driver is proprietary and is not included here.

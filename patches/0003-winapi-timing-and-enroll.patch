@@ -1,0 +1,366 @@
+WinAPI time/string/TIB fixes, Ctrl+C and duplicate enrollment handling
+Author: Luc Fauvel, https://github.com/Popax21/synaTudor/pull/67
+
+diff --git a/cli/src/cli.c b/cli/src/cli.c
+index 0edc8efbf9b71578f2d4102c6c46486370ac14a0..a5c947a0dbaff38618f2954d6389cc8107835059 100644
+--- a/cli/src/cli.c
++++ b/cli/src/cli.c
+@@ -2,16 +2,46 @@
+ #include <stdio.h>
+ #include <ctype.h>
+ #include <signal.h>
++#include <semaphore.h>
++#include <errno.h>
++#include <time.h>
+ #include <tudor/log.h>
+ #include "cli.h"
+ 
+-static bool abort_cmd_loop = false;
++static volatile bool abort_cmd_loop = false;
+ static void sigint_handler(int sig) {
+     if(abort_cmd_loop) {
+         log_warn("Forcefully exitting!");
+         exit(EXIT_FAILURE);
+     }
+-    abort_cmd_loop = false;
++    abort_cmd_loop = true;
++}
++
++//Captures wait for a finger with no timeout, so a pending operation has to be cancellable with
++//Ctrl+C - polls the abort flag while waiting and cancels the operation through the driver once set.
++static void async_done_cb(tudor_async_res_t res, bool success, void *ctx) { sem_post((sem_t*) ctx); }
++
++static bool cli_wait_async(tudor_async_res_t res) {
++    sem_t done;
++    sem_init(&done, 0, 0);
++    tudor_set_async_callback(res, async_done_cb, &done);
++
++    bool cancelled = false;
++    while(true) {
++        struct timespec deadline;
++        clock_gettime(CLOCK_REALTIME, &deadline);
++        deadline.tv_nsec += 200000000;
++        if(deadline.tv_nsec >= 1000000000) { deadline.tv_sec++; deadline.tv_nsec -= 1000000000; }
++        if(sem_timedwait(&done, &deadline) == 0) break;
++        if(errno != ETIMEDOUT && errno != EINTR) { perror("sem_timedwait"); abort(); }
++        if(abort_cmd_loop && !cancelled) {
++            log_warn("Cancelling pending operation...");
++            tudor_cancel_async(res);
++            cancelled = true;
++        }
++    }
++    sem_destroy(&done);
++    return tudor_wait_async(res);
+ }
+ 
+ void cli_main_loop(struct tudor_device *device) {
+@@ -66,10 +96,10 @@ void cli_main_loop(struct tudor_device *device) {
+                     //Update enrollment
+                     bool is_done;
+                     tudor_async_res_t async_res = NULL;
+-                    if(!tudor_enroll_capture(device, &is_done, &async_res) || !tudor_wait_async(async_res)) {
++                    if(!tudor_enroll_capture(device, &is_done, &async_res) || !cli_wait_async(async_res)) {
+                         if(async_res) tudor_cleanup_async(async_res);
+ 
+-                        if(!is_done) {
++                        if(!is_done && !abort_cmd_loop) {
+                             log_warn("Retrying enrollment update...");
+                             continue;
+                         }
+@@ -115,10 +145,10 @@ void cli_main_loop(struct tudor_device *device) {
+ 
+                     bool retry;
+                     tudor_async_res_t async_res = NULL;
+-                    if(!tudor_verify(device, guid, TUDOR_FINGER_ANY, &retry, &matches, &async_res) || !tudor_wait_async(async_res)) {
++                    if(!tudor_verify(device, guid, TUDOR_FINGER_ANY, &retry, &matches, &async_res) || !cli_wait_async(async_res)) {
+                         if(async_res) tudor_cleanup_async(async_res);
+ 
+-                        if(retry) {
++                        if(retry && !abort_cmd_loop) {
+                             log_warn("Retrying verify capture...");
+                             continue;
+                         }
+@@ -141,10 +171,10 @@ void cli_main_loop(struct tudor_device *device) {
+                     puts("Put your finger on the sensor");
+                     bool retry;
+                     tudor_async_res_t async_res = NULL;
+-                    if(!tudor_identify(device, &retry, &found_match, &match_guid, &match_finger, &async_res) || !tudor_wait_async(async_res)) {
++                    if(!tudor_identify(device, &retry, &found_match, &match_guid, &match_finger, &async_res) || !cli_wait_async(async_res)) {
+                         if(async_res) tudor_cleanup_async(async_res);
+ 
+-                        if(retry) {
++                        if(retry && !abort_cmd_loop) {
+                             log_warn("Retrying verify capture...");
+                             continue;
+                         }
+diff --git a/libfprint-tod/src/enroll.c b/libfprint-tod/src/enroll.c
+index c75f5fe53628b68345970648f8286aa1238bfc75..bb32b0cc4a77b8c8aa683f79e8cc6ed5309e28bf 100644
+--- a/libfprint-tod/src/enroll.c
++++ b/libfprint-tod/src/enroll.c
+@@ -70,6 +70,16 @@ static void enroll_recv_cb(GObject *src_obj, GAsyncResult *res, gpointer user_da
+                 break;
+             }
+ 
++            //The host refused to commit the enrollment (and already discarded it)
++            if(msg->resp_enroll.duplicate || msg->resp_enroll.failed) {
++                g_info("Tudor host reported enroll %s for GUID %08x... finger %d", msg->resp_enroll.duplicate ? "duplicate" : "commit failure", params->guid.PartA, params->finger);
++                fpi_device_enroll_complete(FP_DEVICE(tdev), NULL, msg->resp_enroll.duplicate
++                    ? fpi_device_error_new(FP_DEVICE_ERROR_DATA_DUPLICATE)
++                    : fpi_device_error_new_msg(FP_DEVICE_ERROR_GENERAL, "Tudor host couldn't commit the enrollment"));
++                free_enroll_params(params);
++                break;
++            }
++
+             //Complete the enrollment
+             //Get the print to enroll
+             FpPrint *print;
+diff --git a/libtudor/src/winapi/internal.h b/libtudor/src/winapi/internal.h
+index 5c3082ee6bb45152503f5d6e286886d0f8870f49..b0a65865bc71f99a8868c462089dc85dd0306b67 100644
+--- a/libtudor/src/winapi/internal.h
++++ b/libtudor/src/winapi/internal.h
+@@ -1,6 +1,7 @@
+ #ifndef LIBTUDOR_WINAPI_INTERNAL_H
+ #define LIBTUDOR_WINAPI_INTERNAL_H
+ 
++#include <time.h>
+ #include "api.h"
+ 
+ //Threading
+@@ -21,6 +22,15 @@ struct win_sync_object {
+ 
+ DWORD win_wait_sync_obj(HANDLE handle, DWORD timeout);
+ 
++//Converts a relative Win32 millisecond timeout into the absolute CLOCK_REALTIME deadline that
++//pthread_cond_timedwait / pthread_timedjoin_np expect.
++static inline void win_timeout_to_abstime(DWORD timeout_ms, struct timespec *ts) {
++    clock_gettime(CLOCK_REALTIME, ts);
++    ts->tv_sec += timeout_ms / 1000;
++    ts->tv_nsec += (long) (timeout_ms % 1000) * 1000000L;
++    if(ts->tv_nsec >= 1000000000L) { ts->tv_sec++; ts->tv_nsec -= 1000000000L; }
++}
++
+ HANDLE win_create_event(const char *name, bool initial_state, bool manual_reset);
+ void win_set_event(HANDLE evt);
+ void win_reset_event(HANDLE evt);
+diff --git a/libtudor/src/winapi/io.c b/libtudor/src/winapi/io.c
+index 5f95d00f71c7801964772a0806e1edc5dadee5d7..ec73697d634b845ea7bb64f03f5fc1352312dbc5 100644
+--- a/libtudor/src/winapi/io.c
++++ b/libtudor/src/winapi/io.c
+@@ -57,6 +57,9 @@ struct ovlp_cb {
+ };
+ 
+ static void *ovlp_cb_thread_func(struct ovlp_cb *cb) {
++    //The callback runs driver code, which needs this thread's own TIB - a new pthread otherwise
++    //inherits its creator's GS base, so e.g. __chkstk would probe against the creator's stack limit.
++    win_init_tib();
+     cb->cb(cb->ovlp, cb->status, cb->ctx);
+     free(cb);
+     return NULL;
+diff --git a/libtudor/src/winapi/string.c b/libtudor/src/winapi/string.c
+index 30b55a0895dba40c9c76344274cb131f69a429c6..78acd04384d4fa0ca5cf646b54862354d7670ebf 100644
+--- a/libtudor/src/winapi/string.c
++++ b/libtudor/src/winapi/string.c
+@@ -1,3 +1,4 @@
++#include <limits.h>
+ #include "internal.h"
+ 
+ #define MAX_DEFAULTCHAR 2
+@@ -34,33 +35,58 @@ __winfnc BOOL GetCPInfo(UINT code_page, CPINFO *info) {
+ }
+ WINAPI(GetCPInfo)
+ 
++//Both conversion functions follow real Win32 semantics: a source length of -1 means "NUL-terminated,
++//convert including the terminator", and a destination size of 0 means "only return the required
++//size". (They used to convert just the first character - mbrtoc16/c16rtomb handle one character
++//per call - leaving the rest of the caller's buffer untouched.)
+ __winfnc int MultiByteToWideChar(UINT code_page, DWORD flags, const char *mbstr, int mblen, char16_t *wstr, int wlen) {
+-    if(mblen < 0) mblen = strlen(mbstr);
++    if(mblen < 0) mblen = (int) strlen(mbstr) + 1;
+     if(mblen == 0) {
+         winerr_set();
+         return 0;
+     }
+ 
+     mbstate_t mbs = {0};
+-    int sz = mbrtoc16((0 < wlen) ? wstr : NULL, mbstr, mblen, &mbs);
+-    if(sz > 0) return sz;
+-    winerr_set();
+-    return 0;
++    const char *src = mbstr;
++    size_t remaining = (size_t) mblen;
++    int out_count = 0;
++    while(remaining > 0) {
++        char16_t c16;
++        size_t consumed = mbrtoc16(&c16, src, remaining, &mbs);
++        if(consumed == (size_t) -1 || consumed == (size_t) -2) { winerr_set(); return 0; }
++        if(consumed == 0) consumed = 1; //mbrtoc16 returns 0 for an embedded NUL that was actually consumed
++        if(wlen > 0) {
++            if(out_count >= wlen) { winerr_set(); return 0; }
++            wstr[out_count] = c16;
++        }
++        out_count++;
++        src += consumed;
++        remaining -= consumed;
++    }
++    return out_count;
+ }
+ WINAPI(MultiByteToWideChar)
+ 
+ __winfnc int WideCharToMultiByte(UINT code_page, DWORD flags, const char16_t *wstr, int wlen, char *mbstr, int mblen) {
+-    if(wlen < 0) wlen = winstr_len(wstr);
++    if(wlen < 0) wlen = winstr_len(wstr) + 1;
+     if(wlen == 0) {
+         winerr_set();
+         return 0;
+     }
+ 
+     mbstate_t mbs = {0};
+-    int sz = c16rtomb((0 < mblen) ? mbstr : NULL, *wstr, &mbs);
+-    if(sz > 0) return sz;
+-    winerr_set();
+-    return 0;
++    int out_count = 0;
++    for(int i = 0; i < wlen; i++) {
++        char buf[MB_LEN_MAX];
++        size_t sz = c16rtomb(buf, wstr[i], &mbs);
++        if(sz == (size_t) -1) { winerr_set(); return 0; }
++        if(mblen > 0) {
++            if(out_count + (int) sz > mblen) { winerr_set(); return 0; }
++            memcpy(mbstr + out_count, buf, sz);
++        }
++        out_count += (int) sz;
++    }
++    return out_count;
+ }
+ WINAPI(WideCharToMultiByte)
+ 
+diff --git a/libtudor/src/winapi/thread.c b/libtudor/src/winapi/thread.c
+index 8b5f2a9b0701c8e84ffc2faf6a69cd577d3c7310..ac2f9cbb36bcd3d0c45bea4419eaf3b073da22eb 100644
+--- a/libtudor/src/winapi/thread.c
++++ b/libtudor/src/winapi/thread.c
+@@ -40,12 +40,11 @@ static DWORD thread_wait(struct win_thread *thread, DWORD timeout) {
+     if(timeout == INFINITE) {
+         cant_fail_ret(pthread_join(thread->thread, NULL));
+     } else {
+-        struct timespec time;
+-        time.tv_nsec = timeout * 10000000L;
+-        time.tv_sec = timeout / 1000L;
+-        int err = pthread_timedjoin_np(thread->thread, NULL, &time);
++        struct timespec deadline;
++        win_timeout_to_abstime(timeout, &deadline);
++        int err = pthread_timedjoin_np(thread->thread, NULL, &deadline);
+         if(err == ETIMEDOUT) return WAIT_TIMEOUT;
+-        cant_fail(err);
++        cant_fail_ret(err);
+     }
+ 
+     thread->has_detached = TRUE;
+diff --git a/libtudor/src/winapi/time.c b/libtudor/src/winapi/time.c
+index 211406e70431f6511a540196d1ed279c62c96ed8..43a6498126de7bf0f9e068d94140a19365d7eeaf 100644
+--- a/libtudor/src/winapi/time.c
++++ b/libtudor/src/winapi/time.c
+@@ -15,15 +15,23 @@ __winfnc BOOL QueryPerformanceCounter(uint64_t *counter) {
+         return FALSE;
+     }
+ 
+-    *counter = time.tv_sec * 1000000lu + time.tv_nsec;
++    //Nanosecond ticks - must match QueryPerformanceFrequency below (this used to add tv_nsec to
++    //tv_sec scaled to microseconds, which isn't a consistent unit at all)
++    *counter = time.tv_sec * 1000000000lu + time.tv_nsec;
+     return TRUE;
+ }
+ WINAPI(QueryPerformanceCounter)
+ 
++__winfnc BOOL QueryPerformanceFrequency(uint64_t *freq) {
++    *freq = 1000000000lu;
++    return TRUE;
++}
++WINAPI(QueryPerformanceFrequency)
++
+ __winfnc DWORD GetTickCount() {
+     uint64_t counter;
+     if(!QueryPerformanceCounter(&counter)) { log_error("QueryPerformanceCounter failed!"); abort(); }
+-    return (DWORD) counter;
++    return (DWORD) (counter / 1000000lu); //Milliseconds, like the real thing
+ }
+ WINAPI(GetTickCount)
+ 
+@@ -31,8 +39,9 @@ __winfnc void GetSystemTimeAsFileTime(FILETIME *outTime) {
+     struct timeval time;
+     assert(gettimeofday(&time, NULL) == 0);
+ 
+-    uint64_t us = time.tv_sec * 10000lu + time.tv_usec;
+-    outTime->dwLowDateTime =  (DWORD) ((us >>  0) & 0xffffffffu);
+-    outTime->dwHighDateTime = (DWORD) ((us >> 32) & 0xffffffffu);
++    //100ns intervals since 1601-01-01 (11644473600s before the Unix epoch)
++    uint64_t ft = (time.tv_sec + 11644473600lu) * 10000000lu + time.tv_usec * 10lu;
++    outTime->dwLowDateTime =  (DWORD) ((ft >>  0) & 0xffffffffu);
++    outTime->dwHighDateTime = (DWORD) ((ft >> 32) & 0xffffffffu);
+ }
+ WINAPI(GetSystemTimeAsFileTime)
+\ No newline at end of file
+diff --git a/tudor-host/inc/tudor/libfprint-proto.h b/tudor-host/inc/tudor/libfprint-proto.h
+index 2de02d3972d922639f3d7875f20a4136b1a7912e..c7a210beb436e69a1b93338cbe6158da5161a205 100644
+--- a/tudor-host/inc/tudor/libfprint-proto.h
++++ b/tudor-host/inc/tudor/libfprint-proto.h
+@@ -98,6 +98,7 @@ struct ipc_msg_resp_enroll {
+     enum ipc_msg_type type;
+ 
+     bool retry, done;
++    bool duplicate, failed; //Only valid if done - no record data follows if either is set
+     uint8_t record_data[];
+ };
+ 
+diff --git a/tudor-host/src/handler.c b/tudor-host/src/handler.c
+index 0ae1d9ac78faf4ce8bd05a7845a73c110e7f0b89..e6c31e2ce298ee5ed76e63ae50ff4b82909c0053 100644
+--- a/tudor-host/src/handler.c
++++ b/tudor-host/src/handler.c
+@@ -87,12 +87,34 @@ static void enroll_cb(tudor_async_res_t *res, bool success, struct handler_state
+     //Send response
+     if(state->action.enroll.done) {
+         //Commit the enrollment
++        //A refused commit (most commonly: the engine considers the finger a duplicate of an existing
++        //record) is a normal outcome to report back, not a reason to kill the host - tudor_enroll_commit
++        //returns false for duplicates too, so the old "overwrite duplicate" branch was unreachable and
++        //every duplicate aborted the host (fprintd then only reports the device as disconnected).
+         bool is_dupl;
+         if(!tudor_enroll_commit(state->dev, &is_dupl)) {
+-            log_error("Couldn't commit enrollment!");
+-            abort();
++            if(is_dupl) {
++                log_warn("Enrollment for GUID %08x... finger %d is a duplicate of an existing record - discarding", state->action.enroll.guid.PartA, state->action.enroll.finger);
++            } else {
++                log_error("Couldn't commit enrollment for GUID %08x... finger %d - discarding", state->action.enroll.guid.PartA, state->action.enroll.finger);
++            }
++
++            if(!tudor_enroll_discard(state->dev)) {
++                log_error("Couldn't discard enrollment!");
++                abort();
++            }
++
++            struct ipc_msg_resp_enroll resp = {
++                .type = IPC_MSG_RESP_ENROLL,
++                .retry = false,
++                .done = true,
++                .duplicate = is_dupl,
++                .failed = !is_dupl
++            };
++            ipc_send_msg(state->ipc_sock, &resp, sizeof(resp));
++            cant_fail_ret(pthread_mutex_unlock(&state->lock));
++            return;
+         }
+-        if(is_dupl) log_warn("Overwritting duplicate enrollment...");
+ 
+         //Find the resulting record
+         cant_fail_ret(pthread_mutex_lock(&state->dev->records_lock));
+@@ -125,7 +147,9 @@ static void enroll_cb(tudor_async_res_t *res, bool success, struct handler_state
+         *resp = (struct ipc_msg_resp_enroll) {
+             .type = IPC_MSG_RESP_ENROLL,
+             .retry = false,
+-            .done = true
++            .done = true,
++            .duplicate = false,
++            .failed = false
+         };
+         memcpy(resp->record_data, enroll_rec->data, enroll_rec->data_size);
+ 
